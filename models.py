@@ -1,31 +1,336 @@
+import json
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import select, update
+from werkzeug.security import check_password_hash, generate_password_hash
+
 from extensions import db
-from datetime import datetime
+
+
+def _parse_completion_dates(history):
+    """Read JSON history and legacy comma-separated dates without rewriting it."""
+    history = history or ''
+    try:
+        dates = json.loads(history)
+    except json.JSONDecodeError:
+        dates = None
+    if isinstance(dates, list):
+        return dates
+    return [day.strip() for day in history.split(',') if day.strip()]
+
+
+class Category(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100, collation='NOCASE'), nullable=False, unique=True)
+
+
+class User(db.Model):
+    """US-27: a registered account. Only a salted hash of the password is stored."""
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(30, collation='NOCASE'), nullable=False, unique=True)
+    password_hash = db.Column(db.String(255), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+
+#: US-32: the states a friend request can be in. Only pending requests can be answered.
+FRIEND_REQUEST_PENDING = 'pending'
+FRIEND_REQUEST_ACCEPTED = 'accepted'
+FRIEND_REQUEST_DECLINED = 'declined'
+
+
+class FriendRequest(db.Model):
+    """US-32: a request from one user to connect with another."""
+    __table_args__ = (db.UniqueConstraint('sender_id', 'receiver_id'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    sender_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    receiver_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    sender = db.relationship('User', foreign_keys=[sender_id])
+    receiver = db.relationship('User', foreign_keys=[receiver_id])
+    status = db.Column(db.String(10), nullable=False, default=FRIEND_REQUEST_PENDING,
+                       server_default=FRIEND_REQUEST_PENDING)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    responded_at = db.Column(db.DateTime, nullable=True)
+
+    @property
+    def is_pending(self):
+        return self.status == FRIEND_REQUEST_PENDING
+
+    def respond(self, accept):
+        """Accept or decline this request. Returns False if it was already answered."""
+        if not self.is_pending:
+            return False
+        self.status = FRIEND_REQUEST_ACCEPTED if accept else FRIEND_REQUEST_DECLINED
+        self.responded_at = datetime.utcnow()
+        return True
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "from": self.sender.username,
+            "to": self.receiver.username,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "responded_at": self.responded_at.isoformat() if self.responded_at else None,
+        }
+
+
+def friends_of(user):
+    """US-32: users connected to ``user`` through an accepted friend request."""
+    accepted = FriendRequest.query.filter(
+        FriendRequest.status == FRIEND_REQUEST_ACCEPTED,
+        (FriendRequest.sender_id == user.id) | (FriendRequest.receiver_id == user.id),
+    ).all()
+    return sorted((request.receiver if request.sender_id == user.id else request.sender
+                   for request in accepted), key=lambda friend: friend.username.lower())
+
+#: Canonical order used whenever scheduled days are saved or displayed.
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+# How often a habit is meant to be completed, mapped to the period used for
+# streak and progress calculations.
+HABIT_FREQUENCIES = {'daily': 'day', 'weekly': 'week', 'monthly': 'month'}
+DEFAULT_FREQUENCY = 'daily'
+
 
 class Habit(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False)
     description = db.Column(db.Text)
+    category_id = db.Column(db.Integer, db.ForeignKey("category.id"), nullable=True)
+    category = db.relationship("Category")
+    # Stored in 24-hour HH:MM format so it can be used directly by time inputs.
+    reminder_time = db.Column(db.String(5), nullable=True)
+    # US-23: a turned-off reminder keeps its time here so it can be turned back on.
+    paused_reminder_time = db.Column(db.String(5), nullable=True)
+    frequency = db.Column(db.String(10), nullable=False, default=DEFAULT_FREQUENCY,
+                          server_default=DEFAULT_FREQUENCY)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     completed_dates = db.Column(db.Text)
+    # Comma-separated subset of WEEKDAYS. Empty/None means no schedule has been set yet.
+    scheduled_days = db.Column(db.Text)
+    # US-07: when on, one missed day per calendar week (Mon-Sun) does not break
+    # the habit's streak.
+    grace_day_enabled = db.Column(db.Boolean, nullable=False, default=False,
+                                  server_default='0')
 
-class MoodEntry(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    mood = db.Column(db.String(50), nullable=False)
-    notes = db.Column(db.Text)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    @property
+    def scheduled_days_list(self):
+        if not self.scheduled_days:
+            return []
+        return self.scheduled_days.split(",")
 
-class Expense(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    description = db.Column(db.String(200), nullable=False)
-    amount = db.Column(db.Float, nullable=False)
-    payer = db.Column(db.String(100), nullable=False)
-    participants = db.Column(db.Text)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    def to_dict(self):
+        """US-11: this habit's current details as plain data for the view endpoints."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "category": self.category.name if self.category else None,
+            "frequency": self.frequency,
+            "reminder_time": self.reminder_time,
+            "reminder_on": self.reminder_on,
+            "scheduled_days": self.scheduled_days_list,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
 
-class Recipe(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(200), nullable=False)
-    ingredients = db.Column(db.Text)
-    instructions = db.Column(db.Text)
-    prep_time = db.Column(db.Integer)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    @property
+    def reminder_on(self):
+        """US-23: True while the habit has an active reminder."""
+        return self.reminder_time is not None
+
+    def turn_off_reminder(self):
+        """US-23: stop the reminder but remember its time."""
+        if self.reminder_time:
+            self.paused_reminder_time = self.reminder_time
+            self.reminder_time = None
+
+    def turn_on_reminder(self):
+        """US-23: restore a turned-off reminder. Returns False if there is none to restore."""
+        if self.reminder_time:
+            return True
+        if not self.paused_reminder_time:
+            return False
+        self.reminder_time = self.paused_reminder_time
+        self.paused_reminder_time = None
+        return True
+
+    @property
+    def frequency_period(self):
+        """The period a single completion covers, e.g. 'week' for a weekly habit."""
+        return HABIT_FREQUENCIES.get(self.frequency or DEFAULT_FREQUENCY, 'day')
+
+
+    @property
+    def completed_today(self):
+        return date.today().isoformat() in _parse_completion_dates(self.completed_dates)
+
+    def mark_complete(self, day):
+        """Record a day once, retrying if another request changes the history.
+
+        Comparing the stored value in the UPDATE prevents concurrent requests
+        from adding duplicates or overwriting another day's completion.
+        """
+        day_string = day.isoformat()
+        while True:
+            previous = db.session.execute(
+                select(Habit.completed_dates).where(Habit.id == self.id)
+            ).scalar_one()
+            dates = _parse_completion_dates(previous)
+            if day_string in dates:
+                return False
+            result = db.session.execute(
+                update(Habit)
+                .where(Habit.id == self.id, Habit.completed_dates == previous)
+                .values(completed_dates=json.dumps([*dates, day_string]))
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount == 1:
+                db.session.commit()
+                db.session.expire(self, ['completed_dates'])
+                return True
+            db.session.rollback()
+
+    def remove_completion(self, day):
+        """US-25: remove a completed day, retrying if another request changes the history.
+
+        Returns False when ``day`` was not marked complete. Uses the same
+        compare-and-swap UPDATE as ``mark_complete`` so concurrent requests
+        cannot overwrite each other.
+        """
+        day_string = day.isoformat()
+        while True:
+            previous = db.session.execute(
+                select(Habit.completed_dates).where(Habit.id == self.id)
+            ).scalar_one()
+            dates = _parse_completion_dates(previous)
+            if day_string not in dates:
+                return False
+            result = db.session.execute(
+                update(Habit)
+                .where(Habit.id == self.id, Habit.completed_dates == previous)
+                .values(completed_dates=json.dumps([d for d in dates if d != day_string]))
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount == 1:
+                db.session.commit()
+                db.session.expire(self, ['completed_dates'])
+                return True
+            db.session.rollback()
+
+    @property
+    def completed_dates_list(self):
+        """Completion dates as date objects (JSON or legacy comma-separated history)."""
+        return [date.fromisoformat(value)
+                for value in _parse_completion_dates(self.completed_dates)]
+
+    def streak_status(self, today=None):
+        """Return the current streak and dates covered by weekly grace."""
+        return calculate_streak_status(
+            self.completed_dates_list, today or date.today(),
+            grace_day=self.grace_day_enabled, scheduled_days=self.scheduled_days_list)
+
+    def current_streak(self, today=None):
+        return self.streak_status(today)[0]
+
+    def is_scheduled_on(self, day):
+        """True if ``day`` is one of the habit's scheduled weekdays (any day when unscheduled)."""
+        scheduled = self.scheduled_days_list
+        return not scheduled or WEEKDAYS[day.weekday()] in scheduled
+
+    @property
+    def recent_completions(self):
+        """The five most recent completion dates, newest first."""
+        return sorted(set(self.completed_dates_list), reverse=True)[:5]
+
+
+    def completion_history(self, start=None, end=None):
+        """Every recorded day, newest first, optionally limited to a date range.
+
+        History is independent of the current schedule: editing a habit must
+        not hide completions that fall outside its new scheduled weekdays.
+        """
+        return sorted(
+            {day for day in self.completed_dates_list
+             if (start is None or day >= start) and (end is None or day <= end)},
+            reverse=True)
+
+    def progress_between(self, start, end):
+        """US-19: scheduled and completed occurrences in an inclusive range."""
+        created_on = self.created_at.date() if self.created_at else start
+        first_day = max(start, created_on)
+        if first_day > end:
+            return {'scheduled': 0, 'completed': 0}
+
+        scheduled_dates = {
+            first_day + timedelta(days=offset)
+            for offset in range((end - first_day).days + 1)
+            if self.is_scheduled_on(first_day + timedelta(days=offset))
+        }
+        completed = scheduled_dates.intersection(self.completed_dates_list)
+        return {'scheduled': len(scheduled_dates), 'completed': len(completed)}
+
+    def calendar_days(self, as_of=None, number_of_days=30):
+        """US-17: classify consecutive days for the habit calendar.
+
+        Completed days take precedence even if an older schedule has since
+        changed. A scheduled day is only missed after it has ended; the current
+        day remains available for completion.
+        """
+        as_of = as_of or date.today()
+        completions = set(self.completed_dates_list)
+        first_day = as_of - timedelta(days=number_of_days - 1)
+        days = []
+        for offset in range(number_of_days):
+            day = first_day + timedelta(days=offset)
+            if day in completions:
+                status = 'completed'
+            elif not self.is_scheduled_on(day):
+                status = 'not-scheduled'
+            elif day < as_of:
+                status = 'missed'
+            else:
+                status = 'scheduled'
+            days.append({'date': day, 'status': status})
+        return days
+
+def calculate_streak_status(completed_dates, today, grace_day=False, scheduled_days=None):
+    """Use one grace day per Mon-Sun week, considering only scheduled days.
+
+    Grace covers the earliest missed scheduled day in each week. Today is not
+    missed until it has ended. Grace preserves a streak without increasing it.
+    Future completions are ignored and history is never changed.
+    """
+    scheduled = set(scheduled_days or WEEKDAYS)
+    done = {day for day in completed_dates
+            if day <= today and WEEKDAYS[day.weekday()] in scheduled}
+    if not done:
+        return 0, []
+    day = min(done)
+    streak = 0
+    used_weeks = set()
+    grace_dates = []
+    while day <= today:
+        if WEEKDAYS[day.weekday()] in scheduled:
+            if day in done:
+                streak += 1
+            elif day < today:
+                week = tuple(day.isocalendar())[:2]
+                if grace_day and week not in used_weeks:
+                    used_weeks.add(week)
+                    grace_dates.append(day)
+                else:
+                    streak = 0
+        day += timedelta(days=1)
+    return streak, grace_dates
+
+
+def calculate_streak(completed_dates, today, grace_day=False, scheduled_days=None):
+    """Count completed scheduled days in the current streak."""
+    return calculate_streak_status(completed_dates, today, grace_day, scheduled_days)[0]
